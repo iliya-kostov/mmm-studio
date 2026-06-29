@@ -2,8 +2,8 @@
 # MAGIC %md
 # MAGIC # MMM Studio — one-shot environment setup
 # MAGIC
-# MAGIC Run this **once** after pulling the repo into a workspace Git folder. It provisions
-# MAGIC everything the app needs, then prints the exact values to drop into `app.yaml`.
+# MAGIC Run this **once** after pulling the repo into a workspace Git folder. When it finishes,
+# MAGIC the entire app is provisioned **and deployed** — nothing else to run.
 # MAGIC
 # MAGIC It is **idempotent** — safe to re-run. It will:
 # MAGIC 1. Create the catalog + 4 schemas (`inputs`, `outputs`, `app`, `models`)
@@ -12,11 +12,13 @@
 # MAGIC 4. Create the MLflow experiment
 # MAGIC 5. Create the modelling Job (pointing at `jobs/mmm_modelling` in this repo)
 # MAGIC 6. Pick a SQL warehouse for the app
-# MAGIC 7. Grant the app's service principal access (if the app already exists)
-# MAGIC 8. Print the `MMM_*` env block + deploy commands
+# MAGIC 7. **Create the Databricks App** + grant its service principal + write `app.yaml` + **deploy**
+# MAGIC 8. Print the live app URL
 # MAGIC
 # MAGIC **Requirements:** Unity Catalog enabled, permission to create a catalog (or use an
-# MAGIC existing one), serverless jobs enabled (or edit the job-compute cell), and a SQL warehouse.
+# MAGIC existing one), permission to create Databricks Apps, serverless jobs enabled (or edit the
+# MAGIC job-compute cell), and a SQL warehouse. The repo's `frontend/dist/` must be committed
+# MAGIC (it is) so the app can be deployed straight from the Git folder.
 
 # COMMAND ----------
 
@@ -36,6 +38,7 @@ dbutils.widgets.text("job_name", "mmm_modelling_job", "Modelling job name")
 dbutils.widgets.text("experiment_path", "/Shared/mmm_app_experiment", "MLflow experiment path")
 dbutils.widgets.dropdown("load_sample_data", "true", ["true", "false"], "Load sample data?")
 dbutils.widgets.text("sample_weeks", "104", "Sample: # weeks")
+dbutils.widgets.dropdown("deploy_app", "true", ["true", "false"], "Create + deploy the app?")
 
 g = dbutils.widgets.get
 CATALOG = g("catalog").strip()
@@ -50,6 +53,7 @@ JOB_NAME = g("job_name").strip()
 EXPERIMENT_PATH = g("experiment_path").strip()
 LOAD_SAMPLE = g("load_sample_data") == "true"
 SAMPLE_WEEKS = int(g("sample_weeks"))
+DEPLOY_APP = g("deploy_app") == "true"
 
 INPUTS_FQ = f"{CATALOG}.{INPUTS}"
 OUTPUTS_FQ = f"{CATALOG}.{OUTPUTS}"
@@ -233,8 +237,12 @@ except Exception:
 import os
 from databricks.sdk.service import jobs
 
-# Derive sibling jobs notebook path from this notebook's location: .../setup/00_setup -> .../jobs/mmm_modelling
+# Derive sibling jobs notebook path from this notebook's location: .../setup/00_setup -> .../jobs/mmm_modelling.
+# notebookPath() returns "/Users/..." (no "/Workspace" prefix); jobs tolerate that but the Apps
+# deploy API requires the fully-qualified "/Workspace/..." form, so normalise it here.
 this_nb = dbutils.notebook.entry_point.getDbutils().notebook().getContext().notebookPath().get()
+if not this_nb.startswith("/Workspace"):
+    this_nb = "/Workspace" + this_nb
 repo_root = os.path.dirname(os.path.dirname(this_nb))  # strip /setup/00_setup
 JOB_NOTEBOOK_PATH = f"{repo_root}/jobs/mmm_modelling"
 print("job notebook path:", JOB_NOTEBOOK_PATH)
@@ -290,70 +298,113 @@ else:
 
 # COMMAND ----------
 
-# MAGIC %md ## 7. Grant the app's service principal access
-# MAGIC The app's service principal only exists **after** the app is created. If you've already
-# MAGIC created the app (`databricks apps create {app_name}`), this grants it read access + the
-# MAGIC ability to use the warehouse and trigger the job. If not, it prints what to run later.
+# MAGIC %md ## 7. Create + grant + deploy the Databricks App
+# MAGIC End-to-end: create the app (which provisions its service principal), grant that SP read
+# MAGIC access to the data + use of the warehouse + the ability to trigger the job, write the
+# MAGIC resolved `app.yaml` (with the `MMM_*` ids) into the Git-folder source, then deploy it.
+# MAGIC The app source is *this* Git folder (`repo_root`), which already contains `app.py`,
+# MAGIC `server/`, and the built `frontend/dist/`.
 
 # COMMAND ----------
 
-sp = None
-try:
-    app = w.apps.get(name=APP_NAME)
-    sp = app.service_principal_client_id or app.service_principal_id
-except Exception as e:
-    print(f"app '{APP_NAME}' not found yet ({type(e).__name__}). Create + deploy it, then re-run this cell.")
+if not DEPLOY_APP:
+    APP_URL = None
+    print("deploy_app=false — skipping app create/deploy. MMM_* values are printed in the final cell.")
+else:
+    from databricks.sdk.service.apps import App, AppDeployment
+    from databricks.sdk.service.workspace import ImportFormat
 
-grant_sql = f"""
-GRANT USE CATALOG ON CATALOG {CATALOG} TO `{{sp}}`;
-GRANT USE SCHEMA, SELECT ON SCHEMA {INPUTS_FQ}  TO `{{sp}}`;
-GRANT USE SCHEMA, SELECT ON SCHEMA {OUTPUTS_FQ} TO `{{sp}}`;
-GRANT USE SCHEMA, SELECT ON SCHEMA {APP_FQ}     TO `{{sp}}`;
-""".strip()
+    # --- create the app (idempotent) ---
+    try:
+        app = w.apps.get(name=APP_NAME)
+        print(f"app '{APP_NAME}' already exists")
+    except Exception:
+        print(f"creating app '{APP_NAME}' (provisions compute + service principal, ~1-2 min)...")
+        app = w.apps.create_and_wait(app=App(
+            name=APP_NAME, description="MMM Studio — self-serve Marketing Mix Modeling"))
+        print(f"created app '{APP_NAME}'")
+    SP = getattr(app, "service_principal_client_id", None) or getattr(app, "service_principal_id", None)
+    print("app service principal:", SP)
 
-if sp:
-    for stmt in grant_sql.format(sp=sp).split(";"):
-        if stmt.strip():
-            spark.sql(stmt.strip())
+    # --- grant the SP: UC read + warehouse CAN_USE + job CAN_MANAGE_RUN ---
+    for stmt in [
+        f"GRANT USE CATALOG ON CATALOG {CATALOG} TO `{SP}`",
+        f"GRANT USE SCHEMA, SELECT ON SCHEMA {INPUTS_FQ}  TO `{SP}`",
+        f"GRANT USE SCHEMA, SELECT ON SCHEMA {OUTPUTS_FQ} TO `{SP}`",
+        f"GRANT USE SCHEMA, SELECT ON SCHEMA {APP_FQ}     TO `{SP}`",
+    ]:
+        spark.sql(stmt)
+    # update_permissions = additive PATCH (set_permissions does a full PUT replace, which the
+    # API rejects when it would leave the resource without an owner).
     from databricks.sdk.service.sql import WarehouseAccessControlRequest, WarehousePermissionLevel
-    w.warehouses.set_permissions(warehouse_id=WAREHOUSE_ID, access_control_list=[
-        WarehouseAccessControlRequest(service_principal_name=sp,
+    w.warehouses.update_permissions(warehouse_id=WAREHOUSE_ID, access_control_list=[
+        WarehouseAccessControlRequest(service_principal_name=SP,
                                       permission_level=WarehousePermissionLevel.CAN_USE)])
     from databricks.sdk.service.jobs import JobAccessControlRequest, JobPermissionLevel
-    w.jobs.set_permissions(job_id=JOB_ID, access_control_list=[
-        JobAccessControlRequest(service_principal_name=sp,
+    w.jobs.update_permissions(job_id=JOB_ID, access_control_list=[
+        JobAccessControlRequest(service_principal_name=SP,
                                 permission_level=JobPermissionLevel.CAN_MANAGE_RUN)])
-    print(f"granted UC + warehouse(CAN_USE) + job(CAN_MANAGE_RUN) to app SP {sp}")
+    print(f"granted UC + warehouse(CAN_USE) + job(CAN_MANAGE_RUN) to SP {SP}")
+
+    # --- write the resolved app.yaml into the Git-folder source, then deploy ---
+    app_yaml = f'''command:
+  - "python"
+  - "-m"
+  - "uvicorn"
+  - "app:app"
+  - "--host"
+  - "0.0.0.0"
+  - "--port"
+  - "8000"
+
+env:
+  - name: MMM_CATALOG
+    value: "{CATALOG}"
+  - name: MMM_WAREHOUSE_ID
+    value: "{WAREHOUSE_ID}"
+  - name: MMM_JOB_ID
+    value: "{JOB_ID}"
+  - name: MMM_INPUT_SCHEMA
+    value: "{INPUTS}"
+  - name: MMM_OUTPUT_SCHEMA
+    value: "{OUTPUTS}"
+  - name: MMM_APP_SCHEMA
+    value: "{APP}"
+'''
+    w.workspace.upload(f"{repo_root}/app.yaml", app_yaml.encode(),
+                       format=ImportFormat.AUTO, overwrite=True)
+    print(f"wrote resolved app.yaml -> {repo_root}/app.yaml")
+
+    print(f"deploying app from {repo_root} (~1-2 min)...")
+    dep = w.apps.deploy_and_wait(app_name=APP_NAME,
+                                 app_deployment=AppDeployment(source_code_path=repo_root))
+    state = dep.status.state if dep.status else None
+    app = w.apps.get(name=APP_NAME)
+    APP_URL = getattr(app, "url", None)
+    print(f"deployment state: {state}")
+    print(f"APP URL: {APP_URL}")
+
+# COMMAND ----------
+
+# MAGIC %md ## 8. Done
+
+# COMMAND ----------
+
+print("=" * 64)
+print("MMM Studio setup complete")
+print("=" * 64)
+print(f"  Catalog           : {CATALOG}")
+print(f"  Warehouse id      : {WAREHOUSE_ID}")
+print(f"  Modelling job id  : {JOB_ID}")
+print(f"  Sample table      : {SAMPLE_TABLE}")
+if DEPLOY_APP and APP_URL:
+    print(f"  App URL           : {APP_URL}")
+    print("=" * 64)
+    print(f"\nOpen the app, go to Select Data -> pick "
+          f"'{SAMPLE_TABLE.split('.')[-1]}' -> Configure Model -> Generate Model.")
 else:
-    print("Run after the app exists — grant SQL (substitute <SP> = service_principal_client_id):\n")
-    print(grant_sql.format(sp="<SP>"))
-    print(f"\ndatabricks warehouses set-permissions {WAREHOUSE_ID} --json "
-          f'\'{{"access_control_list":[{{"service_principal_name":"<SP>","permission_level":"CAN_USE"}}]}}\'')
-    print(f"databricks jobs ... use job_id {JOB_ID} with CAN_MANAGE_RUN")
-
-# COMMAND ----------
-
-# MAGIC %md ## 8. Done — wire up the app
-# MAGIC Copy these into `app.yaml` (or set them in the App's Environment settings), then deploy.
-
-# COMMAND ----------
-
-print("=" * 64)
-print("app.yaml env values:")
-print("=" * 64)
-print(f"  MMM_CATALOG       = {CATALOG}")
-print(f"  MMM_WAREHOUSE_ID  = {WAREHOUSE_ID}")
-print(f"  MMM_JOB_ID        = {JOB_ID}")
-print(f"  MMM_INPUT_SCHEMA  = {INPUTS}   (default)")
-print(f"  MMM_OUTPUT_SCHEMA = {OUTPUTS}  (default)")
-print(f"  MMM_APP_SCHEMA    = {APP}      (default)")
-print("=" * 64)
-print(f"""
-Next:
-  1. Build the frontend:   cd frontend && npm install && npm run build
-  2. Create the app:       databricks apps create {APP_NAME}
-  3. Sync source:          databricks sync . /Workspace/.../{APP_NAME} --exclude node_modules --exclude .venv --exclude frontend/node_modules
-  4. Deploy:               databricks apps deploy {APP_NAME} --source-code-path /Workspace/.../{APP_NAME}
-  5. Re-run cell 7 above to grant the app's service principal.
-  6. Open the app, pick '{SAMPLE_TABLE.split('.')[-1]}', Configure, Generate Model.
-""")
+    print("=" * 64)
+    print("\nApp not deployed (deploy_app=false). To deploy later, set these env vars in app.yaml:")
+    print(f"  MMM_CATALOG={CATALOG}  MMM_WAREHOUSE_ID={WAREHOUSE_ID}  MMM_JOB_ID={JOB_ID}")
+    print(f"then: databricks apps create {APP_NAME} && databricks apps deploy {APP_NAME} "
+          f"--source-code-path <this-git-folder>")
