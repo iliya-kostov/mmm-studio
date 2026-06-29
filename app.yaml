@@ -1,0 +1,20 @@
+command:
+  - "python"
+  - "-m"
+  - "uvicorn"
+  - "app:app"
+  - "--host"
+  - "0.0.0.0"
+  - "--port"
+  - "8000"
+
+# Environment-specific resource ids. Fill these in with the values printed by
+# setup/00_setup.py for your workspace, then deploy. (You can also set them from
+# the App's "Environment" settings in the UI instead of committing them here.)
+env:
+  - name: MMM_CATALOG
+    value: "mmm_app"          # <-- catalog you provisioned with the setup notebook
+  - name: MMM_WAREHOUSE_ID
+    value: "REPLACE_ME"       # <-- SQL warehouse id (printed by setup notebook)
+  - name: MMM_JOB_ID
+    value: "REPLACE_ME"       # <-- modelling job id (printed by setup notebook)
