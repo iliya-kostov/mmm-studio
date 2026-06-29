@@ -202,13 +202,22 @@ else:
 # COMMAND ----------
 
 # MAGIC %md ## 4. MLflow experiment
+# MAGIC
+# MAGIC Created via the **SDK** (a REST call) — deliberately *not* via the `mlflow` library, so
+# MAGIC this notebook has no `mlflow` dependency and runs on any compute (serverless notebook
+# MAGIC environments don't always ship `mlflow`, and `%pip install mlflow` triggers a
+# MAGIC `typing_extensions`/`pydantic-core` conflict). The modelling **job** uses `mlflow` on its
+# MAGIC own serverless/ML compute, where it is available.
 
 # COMMAND ----------
 
-import mlflow
-mlflow.set_registry_uri("databricks-uc")
-exp = mlflow.set_experiment(EXPERIMENT_PATH)
-print(f"experiment ready: {EXPERIMENT_PATH} (id={exp.experiment_id})")
+try:
+    exp_id = w.experiments.create_experiment(name=EXPERIMENT_PATH).experiment_id
+    print(f"created experiment {EXPERIMENT_PATH} (id={exp_id})")
+except Exception:
+    got = w.experiments.get_by_name(experiment_name=EXPERIMENT_PATH)
+    exp_id = got.experiment.experiment_id if got and got.experiment else None
+    print(f"experiment {EXPERIMENT_PATH} already exists (id={exp_id})")
 
 # COMMAND ----------
 
