@@ -311,22 +311,34 @@ if not DEPLOY_APP:
     APP_URL = None
     print("deploy_app=false — skipping app create/deploy. MMM_* values are printed in the final cell.")
 else:
-    from databricks.sdk.service.apps import App, AppDeployment
+    import time
     from databricks.sdk.service.workspace import ImportFormat
+    # Use the generic REST client: the typed `databricks.sdk.service.apps` module isn't present
+    # in every runtime's SDK version, but `api_client.do` + these REST endpoints are stable.
+    api = w.api_client
+
+    def _get_app():
+        return api.do("GET", f"/api/2.0/apps/{APP_NAME}")
 
     # --- create the app (idempotent) ---
     try:
-        app = w.apps.get(name=APP_NAME)
+        app = _get_app()
         print(f"app '{APP_NAME}' already exists")
     except Exception:
         print(f"creating app '{APP_NAME}' (provisions compute + service principal, ~1-2 min)...")
-        app = w.apps.create_and_wait(app=App(
-            name=APP_NAME, description="MMM Studio — self-serve Marketing Mix Modeling"))
+        api.do("POST", "/api/2.0/apps",
+               body={"name": APP_NAME, "description": "MMM Studio — self-serve Marketing Mix Modeling"})
+        app = _get_app()
+        for _ in range(60):
+            if (app.get("compute_status") or {}).get("state") in ("ACTIVE", "STOPPED", "ERROR"):
+                break
+            time.sleep(10)
+            app = _get_app()
         print(f"created app '{APP_NAME}'")
-    SP = getattr(app, "service_principal_client_id", None) or getattr(app, "service_principal_id", None)
+    SP = app.get("service_principal_client_id") or app.get("service_principal_id")
     print("app service principal:", SP)
 
-    # --- grant the SP: UC read + warehouse CAN_USE + job CAN_MANAGE_RUN ---
+    # --- grant the SP: UC read (SQL) + warehouse CAN_USE + job CAN_MANAGE_RUN ---
     for stmt in [
         f"GRANT USE CATALOG ON CATALOG {CATALOG} TO `{SP}`",
         f"GRANT USE SCHEMA, SELECT ON SCHEMA {INPUTS_FQ}  TO `{SP}`",
@@ -334,19 +346,14 @@ else:
         f"GRANT USE SCHEMA, SELECT ON SCHEMA {APP_FQ}     TO `{SP}`",
     ]:
         spark.sql(stmt)
-    # update_permissions = additive PATCH (set_permissions does a full PUT replace, which the
-    # API rejects when it would leave the resource without an owner).
-    from databricks.sdk.service.sql import WarehouseAccessControlRequest, WarehousePermissionLevel
-    w.warehouses.update_permissions(warehouse_id=WAREHOUSE_ID, access_control_list=[
-        WarehouseAccessControlRequest(service_principal_name=SP,
-                                      permission_level=WarehousePermissionLevel.CAN_USE)])
-    from databricks.sdk.service.jobs import JobAccessControlRequest, JobPermissionLevel
-    w.jobs.update_permissions(job_id=JOB_ID, access_control_list=[
-        JobAccessControlRequest(service_principal_name=SP,
-                                permission_level=JobPermissionLevel.CAN_MANAGE_RUN)])
+    # PATCH /permissions = additive (a PUT replace is rejected when it would leave no owner).
+    api.do("PATCH", f"/api/2.0/permissions/warehouses/{WAREHOUSE_ID}",
+           body={"access_control_list": [{"service_principal_name": SP, "permission_level": "CAN_USE"}]})
+    api.do("PATCH", f"/api/2.0/permissions/jobs/{JOB_ID}",
+           body={"access_control_list": [{"service_principal_name": SP, "permission_level": "CAN_MANAGE_RUN"}]})
     print(f"granted UC + warehouse(CAN_USE) + job(CAN_MANAGE_RUN) to SP {SP}")
 
-    # --- write the resolved app.yaml into the Git-folder source, then deploy ---
+    # --- write the resolved app.yaml into the Git-folder source ---
     app_yaml = f'''command:
   - "python"
   - "-m"
@@ -375,12 +382,19 @@ env:
                        format=ImportFormat.AUTO, overwrite=True)
     print(f"wrote resolved app.yaml -> {repo_root}/app.yaml")
 
+    # --- deploy (REST) + wait ---
     print(f"deploying app from {repo_root} (~1-2 min)...")
-    dep = w.apps.deploy_and_wait(app_name=APP_NAME,
-                                 app_deployment=AppDeployment(source_code_path=repo_root))
-    state = dep.status.state if dep.status else None
-    app = w.apps.get(name=APP_NAME)
-    APP_URL = getattr(app, "url", None)
+    dep = api.do("POST", f"/api/2.0/apps/{APP_NAME}/deployments",
+                 body={"source_code_path": repo_root})
+    dep_id = dep.get("deployment_id")
+    state = (dep.get("status") or {}).get("state")
+    for _ in range(90):
+        if state in ("SUCCEEDED", "FAILED", "STOPPED"):
+            break
+        time.sleep(10)
+        state = (api.do("GET", f"/api/2.0/apps/{APP_NAME}/deployments/{dep_id}")
+                 .get("status") or {}).get("state")
+    APP_URL = _get_app().get("url")
     print(f"deployment state: {state}")
     print(f"APP URL: {APP_URL}")
 
